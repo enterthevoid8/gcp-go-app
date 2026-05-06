@@ -1,0 +1,135 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Cloud Build CI/CD Pipeline — GCP Go Platform
+# Triggered on: push to main branch
+# Steps: Vet → Test → Build → Scan → Push → Deploy → Smoke Test
+# ─────────────────────────────────────────────────────────────────────────────
+
+substitutions:
+  _REGION: us-central1
+  _SERVICE_NAME: gcp-go-platform
+  _REPOSITORY: gcp-go-platform
+  _MIN_INSTANCES: '1'
+  _MAX_INSTANCES: '100'
+  _MEMORY: 512Mi
+  _CPU: '1'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+  env:
+    - GOPATH=/go
+    - GOCACHE=/root/.cache/go-build
+    - GOMODCACHE=/root/.cache/go-mod
+
+availableSecrets:
+  secretManager: []
+
+steps:
+  # ── Step 1: Download modules (cached) ────────────────────────────────────
+  - name: 'golang:1.22-alpine'
+    id: 'modules'
+    entrypoint: go
+    args: ['mod', 'download']
+    volumes:
+      - name: go-modules
+        path: /root/.cache
+
+  # ── Step 2: Vet ──────────────────────────────────────────────────────────
+  - name: 'golang:1.22-alpine'
+    id: 'vet'
+    entrypoint: go
+    args: ['vet', './...']
+    waitFor: ['modules']
+    volumes:
+      - name: go-modules
+        path: /root/.cache
+
+  # ── Step 3: Run tests ────────────────────────────────────────────────────
+  - name: 'golang:1.22-alpine'
+    id: 'test'
+    entrypoint: go
+    args: ['test', '-race', '-coverprofile=coverage.out', '-covermode=atomic', './...']
+    waitFor: ['modules']
+    env:
+      - 'APP_ENV=test'
+    volumes:
+      - name: go-modules
+        path: /root/.cache
+
+  # ── Step 4: Build Docker image ───────────────────────────────────────────
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build'
+    args:
+      - 'build'
+      - '--platform=linux/amd64'
+      - '--cache-from=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:latest'
+      - '--tag=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:$COMMIT_SHA'
+      - '--tag=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:latest'
+      - '.'
+    waitFor: ['test', 'vet']
+
+  # ── Step 5: Trivy vulnerability scan ─────────────────────────────────────
+  - name: 'aquasec/trivy:latest'
+    id: 'security-scan'
+    args:
+      - 'image'
+      - '--severity=CRITICAL,HIGH'
+      - '--exit-code=1'
+      - '--no-progress'
+      - '--ignore-unfixed'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:$COMMIT_SHA'
+    waitFor: ['build']
+
+  # ── Step 6: Push to Artifact Registry ───────────────────────────────────
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push'
+    args:
+      - 'push'
+      - '--all-tags'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}'
+    waitFor: ['security-scan']
+
+  # ── Step 7: Deploy to Cloud Run ──────────────────────────────────────────
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: 'deploy'
+    args:
+      - 'run'
+      - 'deploy'
+      - '${_SERVICE_NAME}'
+      - '--image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:$COMMIT_SHA'
+      - '--region=${_REGION}'
+      - '--platform=managed'
+      - '--memory=${_MEMORY}'
+      - '--cpu=${_CPU}'
+      - '--min-instances=${_MIN_INSTANCES}'
+      - '--max-instances=${_MAX_INSTANCES}'
+      - '--timeout=60s'
+      - '--concurrency=250'
+      - '--add-cloudsql-instances=$PROJECT_ID:${_REGION}:go-platform-db'
+      - '--service-account=go-platform-sa@$PROJECT_ID.iam.gserviceaccount.com'
+      - '--set-env-vars=GCP_PROJECT_ID=$PROJECT_ID,GCP_REGION=${_REGION},APP_ENV=production'
+      - '--set-secrets=DB_PASSWORD=db-password:latest,REDIS_PASSWORD=redis-password:latest'
+      - '--labels=app=${_SERVICE_NAME},env=production,commit=$COMMIT_SHA'
+      - '--no-allow-unauthenticated'
+    waitFor: ['push']
+
+  # ── Step 8: Smoke test ────────────────────────────────────────────────────
+  - name: 'gcr.io/cloud-builders/curl'
+    id: 'smoke-test'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        SERVICE_URL=$(gcloud run services describe ${_SERVICE_NAME} \
+          --region=${_REGION} --format='value(status.url)')
+        echo "Smoke testing: $${SERVICE_URL}/health/live"
+        curl --fail --silent --show-error --retry 5 --retry-delay 5 \
+          "$${SERVICE_URL}/health/live"
+        echo "✅ Smoke test passed"
+    waitFor: ['deploy']
+
+images:
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:$COMMIT_SHA'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_SERVICE_NAME}:latest'
+
+timeout: '20m'

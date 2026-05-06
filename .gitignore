@@ -1,0 +1,12 @@
+bin/
+dist/
+*.exe
+*.test
+*.out
+coverage.out
+.env
+service-account-key.json
+*.pem
+*.key
+vendor/
+.DS_Store
